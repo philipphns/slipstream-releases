@@ -1,0 +1,141 @@
+# Builds Slipstream for Windows and publishes it as a release of THIS repo.
+#
+# Why the build lives here and not in the code repo:
+#   The code repo (philipphns/slipstream) is private. GitHub only gives private
+#   repos a small monthly allowance of build time, and when it is used up no
+#   job starts at all. Standard runners are free for public repos, so the build
+#   runs here, fetches the private code with a read-only deploy key, and
+#   publishes the result with this repo's own token. No billing, no other
+#   token.
+#
+# How to start a build:
+#   - push a tag vX.Y.Z to this repo: builds the same tag of the code repo
+#     (this is what tools/release.sh in the code repo does), or
+#   - Actions tab > build > Run workflow: builds the code repo's main branch
+#     (or the branch/tag typed into the box).
+#   The release is always named after __version__ in slipstream/__init__.py.
+#   A version that already has a release is refused: raise __version__ first.
+#
+# One secret is needed (Settings > Secrets and variables > Actions):
+#   SLIPSTREAM_DEPLOY_KEY  private half of an SSH key pair whose public half
+#                          is a read-only deploy key on the code repo.
+#
+# Result: a release with
+#   Slipstream-Setup-<version>.exe     installer (the in-app updater uses it)
+#   Slipstream-portable-<version>.zip
+#   SHA256SUMS.txt                     checked by the updater before installing
+#
+# This repo is public, so the logs of these runs are public too. They show
+# file and test names, never source code. Nothing here may print secrets.
+# Only tag pushes and the manual button start it (both need write access), so
+# pull requests from forks can never reach the secret.
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or tag of the code repo to build"
+        default: main
+
+permissions:
+  contents: write   # create the release (and its tag) in this repo
+
+concurrency:
+  group: release    # one build at a time, so two runs can't publish the same version
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: src   # the code repo is checked out into src/
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # tag push: build that tag; manual run: build the ref from the box
+      CODE_REF: ${{ github.event_name == 'push' && github.ref_name || inputs.ref }}
+      # Python on Windows otherwise writes redirected output as cp1252, which
+      # breaks non-ASCII characters in the release notes.
+      PYTHONUTF8: "1"
+    steps:
+      - name: Check that the deploy key secret exists
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        env:
+          KEY: ${{ secrets.SLIPSTREAM_DEPLOY_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::Secret SLIPSTREAM_DEPLOY_KEY is missing. See the header of .github/workflows/build.yml."
+            exit 1
+          fi
+      - name: Fetch the code (private repo, read-only deploy key)
+        uses: actions/checkout@v5
+        with:
+          repository: philipphns/slipstream
+          ref: ${{ env.CODE_REF }}
+          ssh-key: ${{ secrets.SLIPSTREAM_DEPLOY_KEY }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Version
+        id: ver
+        shell: bash
+        run: |
+          # tr: Python on Windows ends the line with \r\n
+          v="$(python -c 'import slipstream; print(slipstream.__version__)' | tr -d '\r\n')"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match __version__ $v"
+            exit 1
+          fi
+          if gh release view "v$v" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::v$v is already released. Raise __version__ in slipstream/__init__.py, or delete that release to rebuild it."
+            exit 1
+          fi
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q
+      - name: Build exe
+        run: pyinstaller slipstream.spec --noconfirm --log-level WARN
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          # Look the compiler up instead of hard-coding "Inno Setup 6".
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe" | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
+          & $iscc.FullName "/DAppVersion=${{ steps.ver.outputs.version }}" installer\slipstream.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+      - name: Zip and checksums
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          Compress-Archive -Path dist/Slipstream -DestinationPath "Output/Slipstream-portable-$v.zip"
+          Push-Location Output
+          Get-ChildItem -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content -Encoding ascii SHA256SUMS.txt
+          Pop-Location
+      - name: Release notes from CHANGELOG
+        # The CHANGELOG.md section of this version becomes the release text,
+        # which the in-app updater can show.
+        shell: bash
+        run: python tools/release_notes.py > RELEASE_NOTES.md
+      - name: Publish the release
+        # Creates the tag on this repo's default branch if it does not exist
+        # yet (manual runs). Tags made by this token do not start a new run.
+        shell: bash
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          gh release create "v$v" Output/* --repo "$GITHUB_REPOSITORY" \
+            --title "Slipstream $v" --notes-file RELEASE_NOTES.md
